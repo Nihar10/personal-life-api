@@ -31,7 +31,17 @@ Copy `.env.example` to `.env`:
 | `GITHUB_TOKEN` | *(empty)* | Optional server-side token (never returned by API) |
 | `LIFE_API_KEY` | *(empty)* | If set, write endpoints require `X-API-Key` header |
 | `REQUIRE_KEY_FOR_READ` | `false` | Set `true` to protect `GET` endpoints too |
-| `LIFE_DB_PATH` | `data/life.db` | Path to SQLite database file |
+| `DATABASE_URL` | *(empty)* | Optional PostgreSQL URL (e.g. Neon Postgres) — switches automatically from SQLite to Postgres |
+| `LIFE_DB_PATH` | `data/life.db` | Path to SQLite database file (when `DATABASE_URL` is unset) |
+
+## Deploying Live (Vercel + Neon Postgres)
+
+This repo includes [vercel.json](vercel.json) and automatic SQLite/PostgreSQL switching in `db.py`:
+
+1. Import `Nihar10/personal-life-api` into **Vercel** (Python Flask runtime auto-detects `app` in `app.py`).
+2. Add **Neon Postgres** from the Vercel Marketplace so `DATABASE_URL` is provisioned automatically (without `DATABASE_URL`, Vercel falls back to ephemeral `/tmp/life.db`).
+3. Set `LIFE_API_KEY` in Vercel Environment Variables to keep the dashboard readable while protecting `POST`/`DELETE` routes (use the **Unlock Writes** button in the top bar).
+4. Optionally set `GITHUB_USERNAME` / `GITHUB_TOKEN` in Vercel Environment Variables for one-click server-side syncs.
 
 ## Key API Endpoints
 

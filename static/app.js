@@ -20,6 +20,8 @@
     query: "",
     includeDemo: true,
     activeEndpoint: ENDPOINTS[1],
+    apiKeyRequired: false,
+    apiKey: sessionStorage.getItem("life_api_key") || "",
     toastTimer: null,
   };
 
@@ -64,9 +66,13 @@
   }
 
   async function apiFetch(path, options = {}) {
+    const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+    if (state.apiKey) {
+      headers["X-API-Key"] = state.apiKey;
+    }
     const resp = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
       ...options,
+      headers,
     });
     let data = {};
     try {
@@ -75,9 +81,50 @@
       data = {};
     }
     if (!resp.ok) {
+      if (resp.status === 401 && state.apiKeyRequired) {
+        updateApiKeyButton();
+      }
       throw new Error(data.error || data.message || `HTTP ${resp.status}`);
     }
     return data;
+  }
+
+  function updateApiKeyButton() {
+    const btn = $("apiKeyBtn");
+    if (!btn) return;
+    if (!state.apiKeyRequired) {
+      btn.hidden = true;
+      return;
+    }
+    btn.hidden = false;
+    if (state.apiKey) {
+      btn.textContent = "Writes Unlocked";
+      btn.classList.add("btn-unlocked");
+    } else {
+      btn.textContent = "Unlock Writes";
+      btn.classList.remove("btn-unlocked");
+    }
+  }
+
+  function initApiKeyButton() {
+    const btn = $("apiKeyBtn");
+    if (!btn) return;
+    btn.addEventListener("click", () => {
+      const promptMsg = state.apiKey
+        ? "Update your LIFE_API_KEY (leave blank to clear from this tab):"
+        : "Enter your LIFE_API_KEY to enable Sync, Demo, Ingest, and Delete in this browser tab:";
+      const entered = window.prompt(promptMsg, "");
+      if (entered === null) return;
+      state.apiKey = entered.trim();
+      if (state.apiKey) {
+        sessionStorage.setItem("life_api_key", state.apiKey);
+        showToast("API key saved for this tab.");
+      } else {
+        sessionStorage.removeItem("life_api_key");
+        showToast("API key cleared.");
+      }
+      updateApiKeyButton();
+    });
   }
 
   // ---- Tabs ----
@@ -110,8 +157,15 @@
     try {
       const data = await apiFetch("/api/v1/health");
       statusEl.className = "status-dot ok";
-      textEl.textContent = `Online · ${data.total_events} events`;
+      const storageLabel = data.storage ? ` · ${data.storage}` : "";
+      textEl.textContent = `Online · ${data.total_events} events${storageLabel}`;
       $("versionPill").textContent = `v${data.version}`;
+      state.apiKeyRequired = Boolean(data.api_key_enabled);
+      updateApiKeyButton();
+      const banner = $("ephemeralBanner");
+      if (banner) {
+        banner.hidden = data.storage !== "sqlite-ephemeral";
+      }
       if (!$("ghUsername").value && data.default_github_username) {
         $("ghUsername").value = data.default_github_username;
       }
@@ -555,6 +609,7 @@
 
   // ---- Boot ----
   initTabs();
+  initApiKeyButton();
   initSyncForm();
   initFilters();
   initExplorer();

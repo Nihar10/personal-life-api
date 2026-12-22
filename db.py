@@ -1,9 +1,14 @@
-"""SQLite persistence layer and analytics queries for Personal Life API."""
+"""Dual SQLite / PostgreSQL persistence layer for Personal Life API.
+
+Uses PostgreSQL automatically when DATABASE_URL (e.g. Neon Postgres) is set,
+and falls back to local SQLite for zero-setup local development.
+"""
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -39,7 +44,7 @@ def sanitize_url(url: str | None) -> str | None:
     return None
 
 
-SCHEMA_SQL = """
+SQLITE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     external_id TEXT UNIQUE,
@@ -76,19 +81,119 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
+POSTGRES_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS events (
+        id BIGSERIAL PRIMARY KEY,
+        external_id TEXT UNIQUE,
+        source TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT,
+        url TEXT,
+        occurred_at TEXT NOT NULL,
+        tags TEXT NOT NULL DEFAULT '[]',
+        metadata TEXT NOT NULL DEFAULT '{}',
+        is_demo INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_events_source ON events(source)",
+    "CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type)",
+    """
+    CREATE TABLE IF NOT EXISTS sync_runs (
+        id BIGSERIAL PRIMARY KEY,
+        source TEXT NOT NULL,
+        status TEXT NOT NULL,
+        items_fetched INTEGER NOT NULL DEFAULT 0,
+        items_inserted INTEGER NOT NULL DEFAULT 0,
+        message TEXT,
+        ran_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+)
+
 
 class LifeDB:
-    def __init__(self, db_path: Path):
+    def __init__(
+        self,
+        db_path: Path,
+        database_url: str = "",
+        is_vercel: bool = False,
+    ):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.init_schema()
+        self.database_url = (database_url or "").strip()
+        if self.database_url.startswith("postgres://"):
+            self.database_url = "postgresql://" + self.database_url[len("postgres://") :]
+        self.is_postgres = self.database_url.startswith("postgresql://")
+        self.is_vercel = is_vercel
+        self._schema_ready = False
+        self._schema_lock = threading.Lock()
 
-    @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
+        if self.is_postgres:
+            self.backend_name = "postgres"
+        elif self.is_vercel:
+            self.backend_name = "sqlite-ephemeral"
+        else:
+            self.backend_name = "sqlite"
+
+        if not self.is_postgres:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.ensure_schema()
+
+    def _ph(self) -> str:
+        return "%s" if self.is_postgres else "?"
+
+    def _open_raw(self) -> Any:
+        if self.is_postgres:
+            import psycopg
+            from psycopg.rows import dict_row
+
+            return psycopg.connect(
+                self.database_url,
+                row_factory=dict_row,
+                connect_timeout=10,
+            )
         conn = sqlite3.connect(str(self.db_path), timeout=10)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        return conn
+
+    def ensure_schema(self) -> None:
+        if self._schema_ready:
+            return
+        with self._schema_lock:
+            if self._schema_ready:
+                return
+            conn = self._open_raw()
+            try:
+                if self.is_postgres:
+                    with conn.cursor() as cur:
+                        for stmt in POSTGRES_SCHEMA_STATEMENTS:
+                            cur.execute(stmt)
+                else:
+                    conn.executescript(SQLITE_SCHEMA_SQL)
+                conn.commit()
+                self._schema_ready = True
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    @contextmanager
+    def connect(self) -> Iterator[Any]:
+        self.ensure_schema()
+        conn = self._open_raw()
         try:
             yield conn
             conn.commit()
@@ -98,12 +203,8 @@ class LifeDB:
         finally:
             conn.close()
 
-    def init_schema(self) -> None:
-        with self.connect() as conn:
-            conn.executescript(SCHEMA_SQL)
-
     @staticmethod
-    def _row_to_event(row: sqlite3.Row) -> dict[str, Any]:
+    def _row_to_event(row: Any) -> dict[str, Any]:
         try:
             tags = json.loads(row["tags"] or "[]")
         except json.JSONDecodeError:
@@ -113,7 +214,7 @@ class LifeDB:
         except json.JSONDecodeError:
             metadata = {}
         return {
-            "id": row["id"],
+            "id": int(row["id"]),
             "external_id": row["external_id"],
             "source": row["source"],
             "event_type": row["event_type"],
@@ -149,19 +250,20 @@ class LifeDB:
             metadata = {}
         is_demo = 1 if event.get("is_demo") else 0
         now = utc_now_iso()
+        ph = self._ph()
 
         with self.connect() as conn:
             if external_id:
                 existing = conn.execute(
-                    "SELECT id FROM events WHERE external_id = ?", (external_id,)
+                    f"SELECT id FROM events WHERE external_id = {ph}", (external_id,)
                 ).fetchone()
                 if existing:
                     conn.execute(
-                        """
+                        f"""
                         UPDATE events
-                        SET source = ?, event_type = ?, title = ?, summary = ?,
-                            url = ?, occurred_at = ?, tags = ?, metadata = ?, is_demo = ?
-                        WHERE id = ?
+                        SET source = {ph}, event_type = {ph}, title = {ph}, summary = {ph},
+                            url = {ph}, occurred_at = {ph}, tags = {ph}, metadata = {ph}, is_demo = {ph}
+                        WHERE id = {ph}
                         """,
                         (
                             source,
@@ -177,45 +279,49 @@ class LifeDB:
                         ),
                     )
                     row = conn.execute(
-                        "SELECT * FROM events WHERE id = ?", (existing["id"],)
+                        f"SELECT * FROM events WHERE id = {ph}", (existing["id"],)
                     ).fetchone()
                     return self._row_to_event(row), False
 
-            cur = conn.execute(
-                """
+            insert_sql = f"""
                 INSERT INTO events (
                     external_id, source, event_type, title, summary, url,
                     occurred_at, tags, metadata, is_demo, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    external_id,
-                    source,
-                    event_type,
-                    title,
-                    summary,
-                    url,
-                    occurred_at,
-                    json.dumps(tags),
-                    json.dumps(metadata),
-                    is_demo,
-                    now,
-                ),
+                VALUES ({', '.join([ph] * 11)})
+            """
+            params = (
+                external_id,
+                source,
+                event_type,
+                title,
+                summary,
+                url,
+                occurred_at,
+                json.dumps(tags),
+                json.dumps(metadata),
+                is_demo,
+                now,
             )
-            row = conn.execute(
-                "SELECT * FROM events WHERE id = ?", (cur.lastrowid,)
-            ).fetchone()
+            if self.is_postgres:
+                row = conn.execute(insert_sql + " RETURNING *", params).fetchone()
+            else:
+                cur = conn.execute(insert_sql, params)
+                row = conn.execute(
+                    f"SELECT * FROM events WHERE id = {ph}", (cur.lastrowid,)
+                ).fetchone()
             return self._row_to_event(row), True
 
     def get_event(self, event_id: int) -> dict[str, Any] | None:
+        ph = self._ph()
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+            row = conn.execute(f"SELECT * FROM events WHERE id = {ph}", (event_id,)).fetchone()
             return self._row_to_event(row) if row else None
 
     def delete_event(self, event_id: int) -> bool:
+        ph = self._ph()
         with self.connect() as conn:
-            cur = conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
+            cur = conn.execute(f"DELETE FROM events WHERE id = {ph}", (event_id,))
             return cur.rowcount > 0
 
     def delete_demo_events(self) -> int:
@@ -236,25 +342,30 @@ class LifeDB:
     ) -> dict[str, Any]:
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
+        ph = self._ph()
 
         clauses: list[str] = []
         params: list[Any] = []
 
         if source and source != "all":
-            clauses.append("source = ?")
+            clauses.append(f"source = {ph}")
             params.append(source.strip().lower())
         if event_type and event_type != "all":
-            clauses.append("event_type = ?")
+            clauses.append(f"event_type = {ph}")
             params.append(event_type.strip().lower())
         if not include_demo:
             clauses.append("is_demo = 0")
         if repo:
-            clauses.append("json_extract(metadata, '$.repo') = ?")
+            if self.is_postgres:
+                clauses.append(f"(metadata::jsonb ->> 'repo') = {ph}")
+            else:
+                clauses.append(f"json_extract(metadata, '$.repo') = {ph}")
             params.append(repo.strip())
         if query:
             like = f"%{query.strip()}%"
             clauses.append(
-                "(title LIKE ? OR IFNULL(summary, '') LIKE ? OR IFNULL(metadata, '') LIKE ? OR IFNULL(tags, '') LIKE ?)"
+                f"(LOWER(title) LIKE LOWER({ph}) OR LOWER(COALESCE(summary, '')) LIKE LOWER({ph}) "
+                f"OR LOWER(COALESCE(metadata, '')) LIKE LOWER({ph}) OR LOWER(COALESCE(tags, '')) LIKE LOWER({ph}))"
             )
             params.extend([like, like, like, like])
 
@@ -269,16 +380,16 @@ class LifeDB:
                 SELECT * FROM events
                 {where_sql}
                 ORDER BY occurred_at DESC, id DESC
-                LIMIT ? OFFSET ?
+                LIMIT {ph} OFFSET {ph}
                 """,
                 [*params, limit, offset],
             ).fetchall()
 
         return {
-            "total": total,
+            "total": int(total),
             "limit": limit,
             "offset": offset,
-            "has_more": (offset + len(rows)) < total,
+            "has_more": (offset + len(rows)) < int(total),
             "items": [self._row_to_event(r) for r in rows],
         }
 
@@ -287,8 +398,9 @@ class LifeDB:
         today = datetime.now(timezone.utc).date()
         start_date = today - timedelta(days=days - 1)
         start_iso = f"{start_date.isoformat()}T00:00:00Z"
+        ph = self._ph()
 
-        clauses = ["occurred_at >= ?"]
+        clauses = [f"occurred_at >= {ph}"]
         params: list[Any] = [start_iso]
         if not include_demo:
             clauses.append("is_demo = 0")
@@ -305,7 +417,7 @@ class LifeDB:
                 params,
             ).fetchall()
 
-        counts_by_day = {row["day"]: row["count"] for row in rows}
+        counts_by_day = {row["day"]: int(row["count"]) for row in rows}
         series = []
         max_count = 0
         total_events = 0
@@ -336,8 +448,12 @@ class LifeDB:
             rows = conn.execute(
                 f"SELECT source, event_type, occurred_at, metadata, is_demo FROM events {where_sql} ORDER BY occurred_at DESC"
             ).fetchall()
-            demo_count = conn.execute("SELECT COUNT(*) AS cnt FROM events WHERE is_demo = 1").fetchone()["cnt"]
-            real_count = conn.execute("SELECT COUNT(*) AS cnt FROM events WHERE is_demo = 0").fetchone()["cnt"]
+            demo_count = int(
+                conn.execute("SELECT COUNT(*) AS cnt FROM events WHERE is_demo = 1").fetchone()["cnt"]
+            )
+            real_count = int(
+                conn.execute("SELECT COUNT(*) AS cnt FROM events WHERE is_demo = 0").fetchone()["cnt"]
+            )
             last_sync_row = conn.execute(
                 "SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1"
             ).fetchone()
@@ -370,7 +486,6 @@ class LifeDB:
             if meta.get("language"):
                 languages[str(meta["language"])] += 1
 
-        # Current & longest daily streak
         sorted_dates = sorted(
             datetime.strptime(d, "%Y-%m-%d").date() for d in active_days
         )
@@ -422,40 +537,48 @@ class LifeDB:
         message: str = "",
     ) -> dict[str, Any]:
         ran_at = utc_now_iso()
+        ph = self._ph()
+        sql = f"""
+            INSERT INTO sync_runs (source, status, items_fetched, items_inserted, message, ran_at)
+            VALUES ({', '.join([ph] * 6)})
+        """
+        params = (source, status, items_fetched, items_inserted, message[:500], ran_at)
         with self.connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO sync_runs (source, status, items_fetched, items_inserted, message, ran_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (source, status, items_fetched, items_inserted, message[:500], ran_at),
-            )
-            row = conn.execute("SELECT * FROM sync_runs WHERE id = ?", (cur.lastrowid,)).fetchone()
+            if self.is_postgres:
+                row = conn.execute(sql + " RETURNING *", params).fetchone()
+            else:
+                cur = conn.execute(sql, params)
+                row = conn.execute(
+                    f"SELECT * FROM sync_runs WHERE id = {ph}", (cur.lastrowid,)
+                ).fetchone()
             return dict(row)
 
     def list_sync_runs(self, limit: int = 10) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 50))
+        ph = self._ph()
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM sync_runs ORDER BY id DESC LIMIT ?", (limit,)
+                f"SELECT * FROM sync_runs ORDER BY id DESC LIMIT {ph}", (limit,)
             ).fetchall()
             return [dict(r) for r in rows]
 
     def set_setting(self, key: str, value: str) -> None:
         now = utc_now_iso()
+        ph = self._ph()
         with self.connect() as conn:
             conn.execute(
-                """
+                f"""
                 INSERT INTO settings (key, value, updated_at)
-                VALUES (?, ?, ?)
+                VALUES ({ph}, {ph}, {ph})
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
                 """,
                 (key, value, now),
             )
 
     def get_setting(self, key: str, default: str = "") -> str:
+        ph = self._ph()
         with self.connect() as conn:
-            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            row = conn.execute(f"SELECT value FROM settings WHERE key = {ph}", (key,)).fetchone()
             return row["value"] if row else default
 
     def export_all(self) -> dict[str, Any]:
@@ -468,6 +591,7 @@ class LifeDB:
             ).fetchall()
         return {
             "exported_at": utc_now_iso(),
+            "storage": self.backend_name,
             "count": len(event_rows),
             "events": [self._row_to_event(r) for r in event_rows],
             "sync_runs": [dict(r) for r in sync_rows],

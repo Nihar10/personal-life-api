@@ -38,11 +38,13 @@ class PersonalLifeAPITests(unittest.TestCase):
         page = self.client.get("/")
         self.assertEqual(page.status_code, 200)
         self.assertIn(b"Life API", page.data)
+        page.close()
 
         resp = self.client.get("/api/v1/health")
         self.assertEqual(resp.status_code, 200)
         data = resp.get_json()
         self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["storage"], "sqlite")
         self.assertEqual(data["total_events"], 0)
         self.assertIn("github", data["connectors"])
 
@@ -120,6 +122,20 @@ class PersonalLifeAPITests(unittest.TestCase):
         export_resp = self.client.get("/api/v1/export")
         self.assertEqual(export_resp.status_code, 200)
         self.assertEqual(export_resp.get_json()["count"], 1)
+
+    def test_postgres_url_detection_and_ephemeral_mode(self) -> None:
+        from db import LifeDB
+
+        pg_db = LifeDB(self.db_path, database_url="postgres://user:pass@localhost:5432/life")
+        self.assertTrue(pg_db.is_postgres)
+        self.assertEqual(pg_db.backend_name, "postgres")
+        self.assertTrue(pg_db.database_url.startswith("postgresql://"))
+        self.assertEqual(pg_db._ph(), "%s")
+
+        eph_db = LifeDB(self.db_path, is_vercel=True)
+        self.assertFalse(eph_db.is_postgres)
+        self.assertEqual(eph_db.backend_name, "sqlite-ephemeral")
+        self.assertEqual(eph_db._ph(), "?")
 
     def test_api_key_protection(self) -> None:
         protected_app = create_app(_make_config(self.db_path, api_key="secret123", require_read=False))

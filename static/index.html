@@ -36,11 +36,18 @@
           <span class="dot"></span>
           <span id="healthText">Connecting…</span>
         </span>
+        <button type="button" class="btn btn-ghost btn-sm" id="apiKeyBtn" hidden>
+          Unlock Writes
+        </button>
         <a class="btn btn-ghost btn-sm" href="/api/v1/export" download="personal-life-api-export.json">
           Export JSON
         </a>
       </div>
     </header>
+
+    <div class="notice-banner" id="ephemeralBanner" hidden>
+      <strong>Temporary storage active:</strong> Running on ephemeral serverless SQLite (<code>/tmp/life.db</code>). Connect <strong>Neon Postgres</strong> (<code>DATABASE_URL</code>) in Vercel to keep synced commits and events permanently.
+    </div>
 
     <main class="main-content">
       <!-- Global Toast -->

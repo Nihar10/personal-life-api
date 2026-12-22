@@ -30,7 +30,11 @@ def create_app(config: type[Config] | None = None) -> Flask:
     app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
     CORS(app, resources={r"/api/*": {"origins": "*"}})
 
-    db = LifeDB(cfg.DB_PATH)
+    db = LifeDB(
+        cfg.DB_PATH,
+        database_url=cfg.DATABASE_URL,
+        is_vercel=cfg.IS_VERCEL,
+    )
     github_connector = GitHubConnector()
     connectors = {
         github_connector.name: github_connector,
@@ -71,6 +75,7 @@ def create_app(config: type[Config] | None = None) -> Flask:
             {
                 "status": "ok",
                 "version": cfg.APP_VERSION,
+                "storage": db.backend_name,
                 "uptime_seconds": round(time.time() - started_at, 1),
                 "server_time": utc_now_iso(),
                 "total_events": summary["total_events"],
@@ -299,7 +304,12 @@ def create_app(config: type[Config] | None = None) -> Flask:
     return app
 
 
+app = create_app()
+
+
 if __name__ == "__main__":
-    app = create_app()
-    print(f"Personal Life API running at http://{Config.HOST}:{Config.PORT}")
+    print(
+        f"Personal Life API running at http://{Config.HOST}:{Config.PORT} "
+        f"(storage={app.config['LIFE_DB'].backend_name})"
+    )
     app.run(host=Config.HOST, port=Config.PORT, debug=Config.DEBUG)
